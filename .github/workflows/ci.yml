@@ -1,0 +1,165 @@
+# Syntax checks for the tracked configuration files, on Linux.
+#
+# Files are only parsed: nothing is sourced, executed or installed, HOME is
+# not touched and no secrets are used. Each tracked file is classified by its
+# shebang, then by its name:
+#   zsh  (.zshrc, .zshenv, .zprofile, .zlogin, .zlogout, *.zsh): zsh -n
+#   bash (.bashrc, .bash_profile, .bash_login, .bash_logout, .bash_aliases,
+#         *.bash):                                         bash -n, ShellCheck
+#   sh   (.profile, *.sh):                                 sh -n, ShellCheck
+#   JSON, TOML and Git config files:                       parsed
+# ShellCheck does not support zsh, so zsh files get the zsh parser only.
+# "CI result" aggregates the job for branch protection.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One group per pull request, so a newer commit cancels the superseded run.
+  # Pushes, manual runs and other events get a unique group (run_id) and are
+  # never cancelled. The workflow name keeps groups apart from other workflows.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  syntax:
+    name: Syntax (shell and config)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install validation tools
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          zsh --version
+          bash --version | head -n 1
+          shellcheck --version | sed -n 2p
+
+      - name: Check syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          count_zsh=0 count_bash=0 count_sh=0 count_data=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          while IFS= read -r -d '' f; do
+            [ -f "${f}" ] && [ ! -L "${f}" ] || continue
+            base="${f##*/}"
+            first="$(head -n 1 -- "${f}" || true)"
+            kind=""
+            case "${first}" in
+              '#!'*zsh*) kind="zsh" ;;
+              '#!'*bash*) kind="bash" ;;
+              '#!'*/sh | '#!'*/sh\ * | '#!'*'env sh'* | '#!'*dash*) kind="sh" ;;
+            esac
+            if [ -z "${kind}" ]; then
+              case "${base}" in
+                *.zsh | .zshrc | .zshenv | .zprofile | .zlogin | .zlogout) kind="zsh" ;;
+                *.bash | .bashrc | .bash_profile | .bash_login | .bash_logout | .bash_aliases) kind="bash" ;;
+                *.sh | .profile) kind="sh" ;;
+                *.json) kind="json" ;;
+                *.toml) kind="toml" ;;
+                .gitconfig | *.gitconfig) kind="gitconfig" ;;
+              esac
+            fi
+            case "${kind}" in
+              zsh)
+                count_zsh=$((count_zsh + 1))
+                # -f: read no startup files; -n: parse without executing.
+                zsh -f -n -- "${f}" || fail "${f}" "zsh syntax error"
+                ;;
+              bash)
+                count_bash=$((count_bash + 1))
+                bash --noprofile --norc -n -- "${f}" || fail "${f}" "bash syntax error"
+                shellcheck --shell=bash -- "${f}" || fail "${f}" "ShellCheck findings"
+                ;;
+              sh)
+                count_sh=$((count_sh + 1))
+                sh -n -- "${f}" || fail "${f}" "POSIX sh syntax error"
+                shellcheck --shell=sh -- "${f}" || fail "${f}" "ShellCheck findings"
+                ;;
+              json)
+                count_data=$((count_data + 1))
+                python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "${f}" \
+                  || fail "${f}" "invalid JSON"
+                ;;
+              toml)
+                count_data=$((count_data + 1))
+                python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "${f}" \
+                  || fail "${f}" "invalid TOML"
+                ;;
+              gitconfig)
+                count_data=$((count_data + 1))
+                git config --file "${f}" --no-includes --list >/dev/null || fail "${f}" "invalid Git config"
+                ;;
+            esac
+          done < <(git ls-files -z)
+          echo "Checked: zsh=${count_zsh} bash=${count_bash} sh=${count_sh} data=${count_data}"
+          if [ $((count_zsh + count_bash + count_sh + count_data)) -eq 0 ]; then
+            echo "::notice title=Syntax::No shell or configuration files are tracked yet."
+          fi
+          exit "${status}"
+
+  ci-result:
+    name: CI result
+    # always(): a skipped aggregate would count as passing in branch
+    # protection, so it must run (and fail) even when its needs did not pass.
+    if: ${{ always() }}
+    # Required jobs. Keep this list and REQUIRED_JOBS below identical.
+    needs: [syntax]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Fails closed: an empty list, a mismatch between needs and
+      # REQUIRED_JOBS, or any result other than "success" (failure,
+      # cancelled, skipped, missing, empty, unknown) fails this check.
+      - name: Check required jobs
+        shell: bash
+        env:
+          REQUIRED_JOBS: syntax
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          read -r -a required <<< "${REQUIRED_JOBS}"
+          if [ "${#required[@]}" -eq 0 ]; then
+            echo "::error title=CI result::No required jobs are configured."
+            exit 1
+          fi
+          declared="$(jq -r 'keys | join(" ")' <<< "${NEEDS_JSON}")"
+          expected="$(printf '%s\n' "${required[@]}" | LC_ALL=C sort | paste -sd ' ' -)"
+          if [ "${declared}" != "${expected}" ]; then
+            echo "::error title=CI result::needs (${declared}) does not match REQUIRED_JOBS (${expected})."
+            exit 1
+          fi
+          failed=0
+          for job in "${required[@]}"; do
+            result="$(jq -r --arg job "${job}" '.[$job].result // "missing"' <<< "${NEEDS_JSON}")"
+            if [ "${result}" = "success" ]; then
+              echo "${job}: success"
+            else
+              echo "::error title=CI result::Required job '${job}' finished with '${result:-empty}'."
+              failed=1
+            fi
+          done
+          exit "${failed}"
