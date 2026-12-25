@@ -21,7 +21,7 @@ echo "README.md has content."
 kinds=(zsh bash sh json toml gitconfig)
 for kind in "${kinds[@]}"; do : > "${lists}/${kind}"; done
 while IFS= read -r -d '' f; do
-  [ -f "${f}" ] && [ ! -L "${f}" ] || continue
+  if [ ! -f "${f}" ] || [ -L "${f}" ]; then continue; fi
   base="${f##*/}"
   first="$(head -n 1 -- "${f}" || true)"
   kind=""
