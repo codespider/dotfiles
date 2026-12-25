@@ -1,0 +1,22 @@
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      # One PR per codespider/.github release, whichever of its workflows and
+      # actions a file references. Listed first so it wins over the catch-all.
+      shared-ci:
+        applies-to: version-updates
+        patterns: ["codespider/.github*"]
+      github-actions:
+        applies-to: version-updates
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

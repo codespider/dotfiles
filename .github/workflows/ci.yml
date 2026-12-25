@@ -40,168 +40,40 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check out repository
-        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check README
-        shell: bash
-        run: |
-          if [ ! -f README.md ]; then
-            echo "::error file=README.md::README.md is missing."
-            exit 1
-          fi
-          if ! LC_ALL=C grep -q '[^[:space:]]' README.md; then
-            echo "::error file=README.md::README.md is empty."
-            exit 1
-          fi
-          echo "README.md has content."
+      - name: Set up just
+        uses: codespider/.github/.github/actions/setup-just@da0a35cc1ec561117477b1a9f42c96869c4a75b1 # v0.1.0
 
-      # Writes one NUL-separated list of tracked files per kind to RUNNER_TEMP.
-      - name: Discover tracked configuration files
-        id: discover
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        shell: bash
+      # zsh and ShellCheck are only needed to validate files of those kinds, but
+      # scripts/check.sh requires them when such files exist, so make sure they are present.
+      - name: Install validation tools
         run: |
-          set -euo pipefail
-          lists="${RUNNER_TEMP}/dotfiles-lists"
-          kinds=(zsh bash sh json toml gitconfig)
-          mkdir -p "${lists}"
-          for kind in "${kinds[@]}"; do : > "${lists}/${kind}"; done
-          while IFS= read -r -d '' f; do
-            [ -f "${f}" ] && [ ! -L "${f}" ] || continue
-            base="${f##*/}"
-            first="$(head -n 1 -- "${f}" || true)"
-            kind=""
-            case "${first}" in
-              '#!'*zsh*) kind="zsh" ;;
-              '#!'*bash*) kind="bash" ;;
-              '#!'*/sh | '#!'*/sh\ * | '#!'*'env sh'* | '#!'*dash*) kind="sh" ;;
-            esac
-            if [ -z "${kind}" ]; then
-              case "${base}" in
-                *.zsh | .zshrc | .zshenv | .zprofile | .zlogin | .zlogout) kind="zsh" ;;
-                *.bash | .bashrc | .bash_profile | .bash_login | .bash_logout | .bash_aliases) kind="bash" ;;
-                *.sh | .profile) kind="sh" ;;
-                *.json) kind="json" ;;
-                *.toml) kind="toml" ;;
-                .gitconfig | *.gitconfig) kind="gitconfig" ;;
-              esac
-            fi
-            if [ -n "${kind}" ]; then
-              printf '%s\0' "${f}" >> "${lists}/${kind}"
-            fi
-          done < <(git ls-files -z)
-          total=0
-          for kind in "${kinds[@]}"; do
-            n="$(tr -cd '\0' < "${lists}/${kind}" | wc -c | tr -d ' ')"
-            total=$((total + n))
-            echo "${kind}: ${n}"
-          done
-          if [ "${total}" -eq 0 ]; then
-            echo "::notice title=Syntax::No shell or configuration files are tracked yet."
-          fi
-
-      - name: Install required validation tools
-        id: tools
-        if: ${{ !cancelled() && steps.discover.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          lists="${RUNNER_TEMP}/dotfiles-lists"
-          packages=()
-          if [ -s "${lists}/zsh" ] && ! command -v zsh >/dev/null; then
-            packages+=(zsh)
-          fi
-          if { [ -s "${lists}/bash" ] || [ -s "${lists}/sh" ]; } && ! command -v shellcheck >/dev/null; then
-            packages+=(shellcheck)
-          fi
-          if [ "${#packages[@]}" -gt 0 ]; then
+          missing=()
+          command -v zsh >/dev/null || missing+=(zsh)
+          command -v shellcheck >/dev/null || missing+=(shellcheck)
+          if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-          else
-            echo "No validation tools need installing."
-          fi
-          if [ -s "${lists}/zsh" ]; then zsh --version; fi
-          if [ -s "${lists}/bash" ] || [ -s "${lists}/sh" ]; then
-            bash --version | head -n 1
-            shellcheck --version | sed -n 2p
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
           fi
 
-      - name: Check syntax
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          lists="${RUNNER_TEMP}/dotfiles-lists"
-          status=0
-          fail() { echo "::error file=$1::$2"; status=1; }
-          while IFS= read -r -d '' f; do
-            # -f: read no startup files; -n: parse without executing.
-            zsh -f -n -- "${f}" || fail "${f}" "zsh syntax error"
-          done < "${lists}/zsh"
-          while IFS= read -r -d '' f; do
-            bash --noprofile --norc -n -- "${f}" || fail "${f}" "bash syntax error"
-            shellcheck --shell=bash -- "${f}" || fail "${f}" "ShellCheck findings"
-          done < "${lists}/bash"
-          while IFS= read -r -d '' f; do
-            sh -n -- "${f}" || fail "${f}" "POSIX sh syntax error"
-            shellcheck --shell=sh -- "${f}" || fail "${f}" "ShellCheck findings"
-          done < "${lists}/sh"
-          while IFS= read -r -d '' f; do
-            python3 -I -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "${f}" \
-              || fail "${f}" "invalid JSON"
-          done < "${lists}/json"
-          while IFS= read -r -d '' f; do
-            python3 -I -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "${f}" \
-              || fail "${f}" "invalid TOML"
-          done < "${lists}/toml"
-          while IFS= read -r -d '' f; do
-            git config --file "${f}" --no-includes --list >/dev/null || fail "${f}" "invalid Git config"
-          done < "${lists}/gitconfig"
-          exit "${status}"
+      # Reproduce locally with `just check`; the logic lives in scripts/check.sh.
+      - name: Check README, shell and configuration files (just check)
+        run: just check
 
   ci-result:
     name: CI result
     # always(): a skipped aggregate would count as passing in branch
     # protection, so it must run (and fail) even when its needs did not pass.
     if: ${{ always() }}
-    # Required jobs. Keep this list and REQUIRED_JOBS below identical.
     needs: [syntax]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      # Fails closed: an empty list, a mismatch between needs and
-      # REQUIRED_JOBS, or any result other than "success" (failure,
-      # cancelled, skipped, missing, empty, unknown) fails this check.
-      - name: Check required jobs
-        shell: bash
-        env:
-          REQUIRED_JOBS: syntax
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          set -euo pipefail
-          read -r -a required <<< "${REQUIRED_JOBS}"
-          if [ "${#required[@]}" -eq 0 ]; then
-            echo "::error title=CI result::No required jobs are configured."
-            exit 1
-          fi
-          declared="$(jq -r 'keys | join(" ")' <<< "${NEEDS_JSON}")"
-          expected="$(printf '%s\n' "${required[@]}" | LC_ALL=C sort | paste -sd ' ' -)"
-          if [ "${declared}" != "${expected}" ]; then
-            echo "::error title=CI result::needs (${declared}) does not match REQUIRED_JOBS (${expected})."
-            exit 1
-          fi
-          failed=0
-          for job in "${required[@]}"; do
-            result="$(jq -r --arg job "${job}" '.[$job].result // "missing"' <<< "${NEEDS_JSON}")"
-            if [ "${result}" = "success" ]; then
-              echo "${job}: success"
-            else
-              echo "::error title=CI result::Required job '${job}' finished with '${result:-empty}'."
-              failed=1
-            fi
-          done
-          exit "${failed}"
+      - uses: codespider/.github/.github/actions/ci-result@da0a35cc1ec561117477b1a9f42c96869c4a75b1 # v0.1.0
+        with:
+          required-jobs: syntax
+          needs-json: ${{ toJSON(needs) }}
